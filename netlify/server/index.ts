@@ -1,3 +1,4 @@
+import { getDatabase } from "@netlify/database";
 import { getWebSockets, onShutdown, upgradeWebSocket, type Config, type WebSocket } from "@netlify/server";
 import { asc, desc, gt, lt } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/netlify-db";
@@ -5,7 +6,9 @@ import { rsvps } from "../../db/schema.ts";
 
 export const config: Config = { path: ["/api/rsvp", "/api/rsvp/live"] };
 
-const db = drizzle({});
+const database = getDatabase();
+database.pool.on("error", () => console.error("RSVP database connection closed unexpectedly."));
+const db = drizzle({ client: database });
 const pageSize = 12;
 const maxBodyBytes = 8192;
 const headers = { "Cache-Control": "no-store" };
@@ -22,7 +25,6 @@ type PublicWish = { id: number; name: string; attendance: "attending" | "not_att
 const liveSockets = new Set<WebSocket>();
 const announcedIds = new Set<number>();
 let liveTimer: ReturnType<typeof setTimeout> | undefined;
-let liveSeeded = false;
 
 function broadcast(items: PublicWish[]) {
   const fresh = items.filter(item => !announcedIds.has(item.id));
@@ -46,12 +48,7 @@ async function checkForNewWishes() {
   if (!liveSockets.size) return;
   try {
     const recent = await db.select(publicFields).from(rsvps).orderBy(desc(rsvps.id)).limit(liveWindow);
-    if (!liveSeeded) {
-      for (const item of recent) announcedIds.add(item.id);
-      liveSeeded = true;
-    } else {
-      broadcast(recent);
-    }
+    broadcast(recent);
   } catch {
     console.error("Live guest book check failed.");
   }
@@ -69,13 +66,15 @@ function openLiveChannel(request: Request) {
     }
   };
   socket.onmessage = () => {};
-  if (!liveTimer) liveTimer = setTimeout(checkForNewWishes, liveSeeded ? livePollMs : 0);
+  if (!liveTimer) liveTimer = setTimeout(checkForNewWishes, 0);
   return response;
 }
 
-onShutdown(() => {
+onShutdown(async ({ drained }) => {
   if (liveTimer) clearTimeout(liveTimer);
   for (const socket of getWebSockets()) socket.close(1012, "Server restarting");
+  await drained;
+  await database.pool.end();
 });
 
 function invalid(message: string, status = 400) {

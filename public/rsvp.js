@@ -14,7 +14,7 @@ const liveEndpoint = `${location.protocol === "https:" ? "wss" : "ws"}://${locat
 const fallbackPollMs = 8000;
 let nextPage = null;
 let activeRead;
-let initialLoadDone = false;
+let syncedThrough = null;
 let liveSocket = null;
 let reconnectTimer;
 let reconnectDelay = 1000;
@@ -44,12 +44,6 @@ function wishCard(item) {
   return card;
 }
 
-function newestId() {
-  let newest = 0;
-  for (const card of list.children) newest = Math.max(newest, Number(card.dataset.id) || 0);
-  return newest;
-}
-
 // Places a wish in id order (newest first) unless it is already shown.
 function showWish(item, { highlight = false } = {}) {
   if (!item || !Number.isInteger(item.id) || list.querySelector(`[data-id="${item.id}"]`)) return false;
@@ -77,17 +71,20 @@ function setLiveState(state) {
 }
 
 async function catchUp() {
-  if (!initialLoadDone || catchingUp) return;
+  if (syncedThrough === null) {
+    if (!activeRead) loadWishes();
+    return;
+  }
+  if (catchingUp) return;
   catchingUp = true;
   try {
-    let since = newestId();
     for (let round = 0; round < 10; round++) {
-      const response = await fetch(`${endpoint}?after=${since}`, { cache: "no-store" });
+      const response = await fetch(`${endpoint}?after=${syncedThrough}`, { cache: "no-store" });
       if (!response.ok) break;
       const { items } = await response.json();
       for (const item of items) showWish(item, { highlight: true });
+      if (items.length) syncedThrough = items[items.length - 1].id;
       if (items.length < 50) break;
-      since = items[items.length - 1].id;
     }
   } catch {
     // Network hiccup: the next reconnect or fallback check tries again.
@@ -117,27 +114,29 @@ function scheduleReconnect(delay = reconnectDelay) {
 function connectLive() {
   clearTimeout(reconnectTimer);
   if (paused || liveSocket) return;
+  startFallbackPolling();
   if (!("WebSocket" in window)) {
     setLiveState("polling");
-    startFallbackPolling();
     return;
   }
   let socket;
   try {
     socket = new WebSocket(liveEndpoint);
   } catch {
-    startFallbackPolling();
+    setLiveState("polling");
     scheduleReconnect();
     return;
   }
   liveSocket = socket;
   socket.addEventListener("open", () => {
+    if (liveSocket !== socket) return;
     reconnectDelay = 1000;
-    stopFallbackPolling();
+    if (syncedThrough !== null) stopFallbackPolling();
     setLiveState("live");
     catchUp();
   });
   socket.addEventListener("message", event => {
+    if (liveSocket !== socket || syncedThrough === null) return;
     try {
       const message = JSON.parse(event.data);
       if (message?.type === "wishes" && Array.isArray(message.items)) {
@@ -148,7 +147,8 @@ function connectLive() {
     }
   });
   socket.addEventListener("close", event => {
-    if (liveSocket === socket) liveSocket = null;
+    if (liveSocket !== socket) return;
+    liveSocket = null;
     if (paused) return;
     setLiveState("polling");
     startFallbackPolling();
@@ -165,24 +165,34 @@ async function loadWishes({ append = false } = {}) {
   if (!list.childElementCount) feedback.textContent = "Memuat buku ucapan…";
 
   try {
-    const response = await fetch(append ? `${endpoint}?before=${nextPage}` : endpoint, { signal });
+    const response = await fetch(append ? `${endpoint}?before=${nextPage}` : endpoint, { signal, cache: "no-store" });
     if (!response.ok) throw new Error();
     const { items, next } = await response.json();
     if (signal.aborted) return;
     const cards = items.map(wishCard);
-    if (append) list.append(...cards);
-    else list.replaceChildren(...cards);
+    const newest = items[0]?.id ?? 0;
+    if (append) {
+      const existingIds = new Set([...list.children].map(card => card.dataset.id));
+      list.append(...cards.filter(card => !existingIds.has(card.dataset.id)));
+    } else {
+      const newer = [...list.children].filter(card => Number(card.dataset.id) > newest);
+      list.replaceChildren(...newer, ...cards);
+    }
     nextPage = next;
     moreButton.hidden = nextPage === null;
     feedback.textContent = list.childElementCount ? "" : "Belum ada ucapan. Jadilah yang pertama mengirim doa.";
     if (!append) {
-      initialLoadDone = true;
+      syncedThrough ??= newest;
+      if (liveSocket && liveSocket.readyState === WebSocket.OPEN) stopFallbackPolling();
       catchUp();
     }
   } catch {
     if (!signal.aborted) feedback.textContent = "Buku ucapan belum bisa dimuat. Silakan coba lagi.";
   } finally {
-    if (!signal.aborted) refreshButton.disabled = moreButton.disabled = false;
+    if (!signal.aborted) {
+      activeRead = undefined;
+      refreshButton.disabled = moreButton.disabled = false;
+    }
   }
 }
 
@@ -213,7 +223,8 @@ form.addEventListener("submit", async event => {
     });
     if (!response.ok) throw new Error();
     const { item } = await response.json();
-    if (!list.querySelector(`[data-id="${item.id}"]`) && !showWish(item)) list.prepend(wishCard(item));
+    if (!list.querySelector(`[data-id="${item.id}"]`) && !showWish(item, { highlight: true })) list.prepend(wishCard(item));
+    list.scrollTop = 0;
     feedback.textContent = "";
     form.reset();
     guestCount.disabled = false;
