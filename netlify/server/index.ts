@@ -1,15 +1,82 @@
-import type { Config } from "@netlify/server";
-import { desc, lt } from "drizzle-orm";
+import { getWebSockets, onShutdown, upgradeWebSocket, type Config, type WebSocket } from "@netlify/server";
+import { asc, desc, gt, lt } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/netlify-db";
 import { rsvps } from "../../db/schema.ts";
 
-export const config: Config = { path: "/api/rsvp" };
+export const config: Config = { path: ["/api/rsvp", "/api/rsvp/live"] };
 
 const db = drizzle({});
 const pageSize = 12;
 const maxBodyBytes = 8192;
 const headers = { "Cache-Control": "no-store" };
 const publicFields = { id: rsvps.id, name: rsvps.name, attendance: rsvps.attendance, wish: rsvps.wish };
+const maxId = 2147483647;
+const livePollMs = 3000;
+const liveWindow = 25;
+
+type PublicWish = { id: number; name: string; attendance: "attending" | "not_attending"; wish: string };
+
+// Live updates: every open WebSocket on this instance gets new wishes pushed to it.
+// Wishes saved through another instance are picked up by a lightweight database
+// check that only runs while at least one visitor is connected here.
+const liveSockets = new Set<WebSocket>();
+const announcedIds = new Set<number>();
+let liveTimer: ReturnType<typeof setTimeout> | undefined;
+let liveSeeded = false;
+
+function broadcast(items: PublicWish[]) {
+  const fresh = items.filter(item => !announcedIds.has(item.id));
+  if (!fresh.length) return;
+  for (const item of fresh) announcedIds.add(item.id);
+  if (announcedIds.size > liveWindow * 4) {
+    const keep = [...announcedIds].sort((a, b) => b - a).slice(0, liveWindow * 2);
+    announcedIds.clear();
+    for (const id of keep) announcedIds.add(id);
+  }
+  const message = JSON.stringify({ type: "wishes", items: fresh.sort((a, b) => a.id - b.id) });
+  for (const socket of liveSockets) {
+    if (socket.readyState === socket.OPEN) {
+      try { socket.send(message); } catch { /* the close handler cleans up */ }
+    }
+  }
+}
+
+async function checkForNewWishes() {
+  liveTimer = undefined;
+  if (!liveSockets.size) return;
+  try {
+    const recent = await db.select(publicFields).from(rsvps).orderBy(desc(rsvps.id)).limit(liveWindow);
+    if (!liveSeeded) {
+      for (const item of recent) announcedIds.add(item.id);
+      liveSeeded = true;
+    } else {
+      broadcast(recent);
+    }
+  } catch {
+    console.error("Live guest book check failed.");
+  }
+  if (liveSockets.size && !liveTimer) liveTimer = setTimeout(checkForNewWishes, livePollMs);
+}
+
+function openLiveChannel(request: Request) {
+  const { socket, response } = upgradeWebSocket(request, { idleTimeout: 30 });
+  liveSockets.add(socket);
+  socket.onclose = () => {
+    liveSockets.delete(socket);
+    if (!liveSockets.size && liveTimer) {
+      clearTimeout(liveTimer);
+      liveTimer = undefined;
+    }
+  };
+  socket.onmessage = () => {};
+  if (!liveTimer) liveTimer = setTimeout(checkForNewWishes, liveSeeded ? livePollMs : 0);
+  return response;
+}
+
+onShutdown(() => {
+  if (liveTimer) clearTimeout(liveTimer);
+  for (const socket of getWebSockets()) socket.close(1012, "Server restarting");
+});
 
 function invalid(message: string, status = 400) {
   return Response.json({ error: message }, { status, headers });
@@ -50,13 +117,30 @@ async function readSubmission(request: Request): Promise<typeof rsvps.$inferInse
 
 export default async function handleRsvp(request: Request) {
   const url = new URL(request.url);
+  if (url.pathname === "/api/rsvp/live") {
+    if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+      return invalid("Gunakan koneksi WebSocket.", 426);
+    }
+    return openLiveChannel(request);
+  }
   if (url.pathname !== "/api/rsvp") return invalid("Halaman tidak ditemukan.", 404);
 
   try {
     if (request.method === "GET") {
+      const after = url.searchParams.get("after");
+      if (after !== null) {
+        const since = Number(after);
+        if (!Number.isInteger(since) || since < 0 || since > maxId) return invalid("Halaman ucapan tidak valid.");
+        const rows = await db.select(publicFields)
+          .from(rsvps)
+          .where(gt(rsvps.id, since))
+          .orderBy(asc(rsvps.id))
+          .limit(50);
+        return Response.json({ items: rows }, { headers });
+      }
       const before = url.searchParams.get("before");
       const cursor = before === null ? undefined : Number(before);
-      if (cursor !== undefined && (!Number.isInteger(cursor) || cursor < 1 || cursor > 2147483647)) {
+      if (cursor !== undefined && (!Number.isInteger(cursor) || cursor < 1 || cursor > maxId)) {
         return invalid("Halaman ucapan tidak valid.");
       }
       const rows = await db.select(publicFields)
@@ -77,6 +161,7 @@ export default async function handleRsvp(request: Request) {
       const submission = await readSubmission(request);
       if (!submission) return invalid("Periksa nama, status kehadiran, jumlah tamu, dan panjang ucapan.");
       const [item] = await db.insert(rsvps).values(submission).returning(publicFields);
+      broadcast([item]);
       return Response.json({ item }, { status: 201, headers });
     }
 
