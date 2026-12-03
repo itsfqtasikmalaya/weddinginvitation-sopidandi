@@ -8,9 +8,20 @@ const list = document.getElementById("wishesWallList");
 const feedback = document.getElementById("wishesFeedback");
 const refreshButton = document.getElementById("refreshWishes");
 const moreButton = document.getElementById("moreWishes");
+const liveStatus = document.getElementById("wishesLiveStatus");
 const endpoint = "/api/rsvp";
+const liveEndpoint = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/rsvp/live`;
+const fallbackPollMs = 8000;
 let nextPage = null;
 let activeRead;
+let initialLoadDone = false;
+let liveSocket = null;
+let reconnectTimer;
+let reconnectDelay = 1000;
+let fallbackTimer;
+let catchingUp = false;
+let hiddenTimer;
+let paused = false;
 
 function wishCard(item) {
   const card = document.createElement("article");
@@ -19,6 +30,7 @@ function wishCard(item) {
   const badge = document.createElement("span");
   const attending = item.attendance === "attending";
   card.className = "wish-card";
+  card.dataset.id = String(item.id);
   name.textContent = item.name;
   badge.className = attending ? "wish-attendance" : "wish-attendance is-absent";
   badge.textContent = attending ? "Hadir" : "Tidak hadir";
@@ -30,6 +42,118 @@ function wishCard(item) {
     card.append(message);
   }
   return card;
+}
+
+function newestId() {
+  let newest = 0;
+  for (const card of list.children) newest = Math.max(newest, Number(card.dataset.id) || 0);
+  return newest;
+}
+
+// Places a wish in id order (newest first) unless it is already shown.
+function showWish(item, { highlight = false } = {}) {
+  if (!item || !Number.isInteger(item.id) || list.querySelector(`[data-id="${item.id}"]`)) return false;
+  const card = wishCard(item);
+  if (highlight) {
+    card.classList.add("is-new");
+    setTimeout(() => card.classList.remove("is-new"), 5000);
+  }
+  const after = [...list.children].find(existing => Number(existing.dataset.id) < item.id);
+  if (after) list.insertBefore(card, after);
+  else if (nextPage === null || !list.childElementCount) list.append(card);
+  else return false; // belongs to an older page that hasn't been loaded yet
+  feedback.textContent = "";
+  return true;
+}
+
+function setLiveState(state) {
+  if (!liveStatus) return;
+  liveStatus.dataset.state = state;
+  liveStatus.textContent = {
+    live: "Ucapan baru muncul otomatis",
+    polling: "Ucapan baru diperiksa otomatis",
+    connecting: "Menyambungkan pembaruan otomatis…",
+  }[state];
+}
+
+async function catchUp() {
+  if (!initialLoadDone || catchingUp) return;
+  catchingUp = true;
+  try {
+    let since = newestId();
+    for (let round = 0; round < 10; round++) {
+      const response = await fetch(`${endpoint}?after=${since}`, { cache: "no-store" });
+      if (!response.ok) break;
+      const { items } = await response.json();
+      for (const item of items) showWish(item, { highlight: true });
+      if (items.length < 50) break;
+      since = items[items.length - 1].id;
+    }
+  } catch {
+    // Network hiccup: the next reconnect or fallback check tries again.
+  } finally {
+    catchingUp = false;
+  }
+}
+
+function startFallbackPolling() {
+  if (fallbackTimer) return;
+  fallbackTimer = setInterval(() => {
+    if (document.visibilityState === "visible") catchUp();
+  }, fallbackPollMs);
+}
+
+function stopFallbackPolling() {
+  clearInterval(fallbackTimer);
+  fallbackTimer = undefined;
+}
+
+function scheduleReconnect(delay = reconnectDelay) {
+  clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(connectLive, delay);
+  reconnectDelay = Math.min(reconnectDelay * 2, 30000);
+}
+
+function connectLive() {
+  clearTimeout(reconnectTimer);
+  if (paused || liveSocket) return;
+  if (!("WebSocket" in window)) {
+    setLiveState("polling");
+    startFallbackPolling();
+    return;
+  }
+  let socket;
+  try {
+    socket = new WebSocket(liveEndpoint);
+  } catch {
+    startFallbackPolling();
+    scheduleReconnect();
+    return;
+  }
+  liveSocket = socket;
+  socket.addEventListener("open", () => {
+    reconnectDelay = 1000;
+    stopFallbackPolling();
+    setLiveState("live");
+    catchUp();
+  });
+  socket.addEventListener("message", event => {
+    try {
+      const message = JSON.parse(event.data);
+      if (message?.type === "wishes" && Array.isArray(message.items)) {
+        for (const item of message.items) showWish(item, { highlight: true });
+      }
+    } catch {
+      // Ignore malformed messages.
+    }
+  });
+  socket.addEventListener("close", event => {
+    if (liveSocket === socket) liveSocket = null;
+    if (paused) return;
+    setLiveState("polling");
+    startFallbackPolling();
+    scheduleReconnect(event.code === 1012 ? 0 : reconnectDelay);
+  });
 }
 
 async function loadWishes({ append = false } = {}) {
@@ -51,6 +175,10 @@ async function loadWishes({ append = false } = {}) {
     nextPage = next;
     moreButton.hidden = nextPage === null;
     feedback.textContent = list.childElementCount ? "" : "Belum ada ucapan. Jadilah yang pertama mengirim doa.";
+    if (!append) {
+      initialLoadDone = true;
+      catchUp();
+    }
   } catch {
     if (!signal.aborted) feedback.textContent = "Buku ucapan belum bisa dimuat. Silakan coba lagi.";
   } finally {
@@ -85,14 +213,14 @@ form.addEventListener("submit", async event => {
     });
     if (!response.ok) throw new Error();
     const { item } = await response.json();
-    list.prepend(wishCard(item));
+    if (!list.querySelector(`[data-id="${item.id}"]`) && !showWish(item)) list.prepend(wishCard(item));
+    feedback.textContent = "";
     form.reset();
     guestCount.disabled = false;
     status.dataset.state = "saved";
     status.textContent = "Konfirmasi tersimpan. Terima kasih!";
     document.getElementById("wishesWallTitle").focus({ preventScroll: true });
     wall.scrollIntoView();
-    await loadWishes();
   } catch {
     status.dataset.state = "error";
     status.textContent = "Konfirmasi belum tersimpan. Silakan coba lagi.";
@@ -106,4 +234,33 @@ attendance.addEventListener("change", () => {
 });
 refreshButton.addEventListener("click", () => loadWishes());
 moreButton.addEventListener("click", () => loadWishes({ append: true }));
+// Background tabs give up their live connection after a minute and catch up
+// with anything they missed as soon as the guest comes back.
+document.addEventListener("visibilitychange", () => {
+  clearTimeout(hiddenTimer);
+  if (document.visibilityState === "hidden") {
+    hiddenTimer = setTimeout(() => {
+      paused = true;
+      clearTimeout(reconnectTimer);
+      stopFallbackPolling();
+      liveSocket?.close(1000, "Tab hidden");
+      liveSocket = null;
+    }, 60000);
+    return;
+  }
+  if (paused) {
+    paused = false;
+    reconnectDelay = 1000;
+    setLiveState("connecting");
+  }
+  catchUp();
+  connectLive();
+});
+window.addEventListener("online", () => {
+  catchUp();
+  reconnectDelay = 1000;
+  connectLive();
+});
+setLiveState("connecting");
 loadWishes();
+connectLive();

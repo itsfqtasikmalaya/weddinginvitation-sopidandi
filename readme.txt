@@ -7,6 +7,8 @@ RSVP dan buku ucapan
 --------------------
 Konfirmasi disimpan langsung di Netlify Database. Tidak diperlukan Google Sheets, akun tamu, atau pengiriman melalui WhatsApp. Buku Ucapan menampilkan nama, status hadir/tidak hadir, dan pesan opsional. Jumlah tamu disimpan bersama konfirmasi, tetapi tidak dikirim melalui API publik.
 
+Ucapan baru tampil otomatis untuk semua pengunjung yang sedang membuka undangan, di perangkat atau browser apa pun, tanpa perlu memuat ulang halaman. Data tidak disimpan di browser tamu.
+
 Netlify menerapkan migrasi database otomatis saat deploy. Untuk menjalankan situs secara lokal, gunakan `netlify dev --port 8889`.
 
 Musik, kalender, dan lokasi

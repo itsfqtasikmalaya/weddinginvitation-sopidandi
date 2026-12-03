@@ -262,6 +262,13 @@ footer{width:min(100%,var(--canvas-width));max-width:100%;padding:clamp(12px,2.4
 .wishes-controls{display:flex;flex-wrap:wrap;justify-content:center;gap:8px}
 .wishes-controls .action{font-size:.85rem}
 .wishes-controls [hidden]{display:none}
+.wishes-live{display:flex;align-items:center;justify-content:center;gap:.45em;margin:14px 0 0;font-size:.82rem;color:#53749a}
+.wishes-live::before{content:"";width:.5em;height:.5em;border-radius:50%;background:#a9b6c8}
+.wishes-live[data-state="live"]::before{background:#3f9a78;box-shadow:0 0 0 0 #3f9a7866;animation:livePulse 2.4s ease-out infinite}
+.wishes-wall-list .wish-card{transition:background 2.5s ease,border-color 2.5s ease}
+.wish-card.is-new{background:#fffbea;border-inline-start-color:#d9b65c}
+@keyframes livePulse{70%{box-shadow:0 0 0 .55em #3f9a7800}100%{box-shadow:0 0 0 0 #3f9a7800}}
+@media (prefers-reduced-motion:reduce){.wishes-live[data-state="live"]::before{animation:none}}
 
 </style>
 </head>
@@ -325,6 +332,7 @@ footer{width:min(100%,var(--canvas-width));max-width:100%;padding:clamp(12px,2.4
   <h2 id="wishesWallTitle" tabindex="-1">Buku Ucapan</h2>
   <p class="wishes-wall-intro">Ucapan dan doa dari keluarga serta sahabat.</p>
  </header>
+ <p id="wishesLiveStatus" class="wishes-live" data-state="connecting" aria-live="off">Menyambungkan pembaruan otomatis…</p>
  <div id="wishesWallList" class="wishes-wall-list"></div>
  <p id="wishesFeedback" class="wishes-feedback" role="status">Memuat buku ucapan…</p>
  <div class="wishes-controls">
